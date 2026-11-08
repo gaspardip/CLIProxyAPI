@@ -236,6 +236,13 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errArchive.Error()})
 		return
 	}
+	// Runtime-only ownership state is never sourced from an uploaded YAML document.
+	if h.cfg != nil {
+		next.Home = h.cfg.Home
+	}
+	if !h.validateConfigLocked(c, next) {
+		return
+	}
 	// Save the validated canonical tree directly: projecting runtime defaults
 	// back onto it loses explicit nulls, empty maps, and opaque plugin settings.
 	saved, errSave := config.WriteConfigFileCAS(h.configFilePath, onDisk, data)

@@ -188,7 +188,7 @@ func (s *Service) stageHomeOverlayWithClient(ctx context.Context, remoteCfg *con
 	merged.ServerID = baseCfg.ServerID
 	merged.Home = baseCfg.Home
 	storeAuth := merged.Plugins.StoreAuth
-	forceHomeRuntimeConfig(&merged)
+	internalconfig.ForceHomeRuntimeConfig(&merged)
 	syncCfg := merged
 	syncCfg.Plugins.StoreAuth = storeAuth
 
