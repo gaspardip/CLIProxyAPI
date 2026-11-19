@@ -774,6 +774,10 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 		var preRefreshStreamErr error
 		activeAuth.Store(auth)
 		attemptCtx := startAttempt(execCtx)
+		if errPolicy := m.validateDispatchAuth(attemptCtx, routeModel, execOpts, auth); errPolicy != nil {
+			cancelCurrentAttempt()
+			return nil, errPolicy
+		}
 		startStream := time.Now()
 		streamResult, errStream := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 		syncActiveAuth()
@@ -803,6 +807,10 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					activeAuth.Store(auth)
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
+					if errPolicy := m.validateDispatchAuth(attemptCtx, routeModel, execOpts, auth); errPolicy != nil {
+						cancelCurrentAttempt()
+						return nil, errPolicy
+					}
 					streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 					syncActiveAuth()
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
@@ -909,6 +917,10 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					activeAuth.Store(auth)
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
+					if errPolicy := m.validateDispatchAuth(attemptCtx, routeModel, execOpts, auth); errPolicy != nil {
+						cancelCurrentAttempt()
+						return nil, errPolicy
+					}
 					retryStream, retryErr := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 					syncActiveAuth()
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)
