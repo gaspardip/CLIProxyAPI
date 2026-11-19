@@ -1459,8 +1459,9 @@ func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, e
 		return auth, false
 	}
 	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
-	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, failedToken)
-	if errRefresh != nil || refreshed == nil {
+	ctx = context.WithValue(ctx, dispatchProviderContextKey{}, auth.Clone())
+	refreshed, errRefresh := m.refreshAuthForRequestAtEpoch(ctx, auth.ID, failedToken, auth.RegistrationEpoch)
+	if errRefresh != nil || !sameDispatchProvider(auth, refreshed) {
 		log.Debugf("credential refresh before fallback failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
 		return auth, false
 	}
@@ -1596,6 +1597,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if exec == nil {
 		return nil, errors.New("auth or executor not found")
 	}
+	if selected, ok := ctx.Value(dispatchProviderContextKey{}).(*Auth); ok && !sameDispatchProvider(selected, auth) {
+		return nil, errors.New("credential provider changed before refresh")
+	}
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		if resolver, okResolver := store.(interface {
 			RefreshJournalFor(*Auth) (codex.RefreshJournal, error)
@@ -1728,6 +1732,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	updated, err := exec.Refresh(ctx, base.Clone())
 	if credentialVersion != 0 && err != nil && ctx != nil && ctx.Err() != nil && !codex.IsRefreshOutcomeUnknown(err) {
 		return nil, ctx.Err()
+	}
+	if updated != nil && !sameDispatchProvider(base, updated) {
+		return nil, errors.New("credential provider changed during refresh")
 	}
 	now := time.Now()
 	isRefreshDeferred := errors.Is(err, baseauth.ErrRefreshDeferred) || errors.Is(err, codex.ErrSIWCRefreshDeferred)

@@ -3079,6 +3079,10 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 		return nil, errVerifyCredentialSuperseded
 	}
 
+	if !sameDispatchProvider(auth, target) {
+		return auth, errors.New("credential provider changed before preparation")
+	}
+
 	if !preparer.ShouldPrepareRequestAuth(target) {
 		return target, nil
 	}
@@ -3135,6 +3139,9 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 		return latestCommitted, nil
 	}
 
+	if !sameDispatchProvider(auth, updated) {
+		return auth, errors.New("credential provider changed during preparation")
+	}
 	commitCtx := context.WithoutCancel(ctx)
 	if expectedVersion != 0 {
 		saved, committed, baseSuperseded, errUpdate := m.updatePreparedAuthStrict(commitCtx, base, updated)
@@ -3146,6 +3153,9 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 		}
 		if saved == nil {
 			return nil, errVerifyCredentialRemoved
+		}
+		if !sameDispatchProvider(auth, saved) {
+			return auth, errors.New("credential provider changed after preparation")
 		}
 		if !committed || baseSuperseded {
 			return nil, errVerifyCredentialSuperseded
@@ -3161,6 +3171,9 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 		return nil, errUpdate
 	}
 	if saved != nil {
+		if !sameDispatchProvider(auth, saved) {
+			return auth, errors.New("credential provider changed after preparation")
+		}
 		if errCtx := ctx.Err(); errCtx != nil {
 			return saved, errCtx
 		}
