@@ -603,7 +603,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 		}
 		clearedAuthGrantRetry := false
-		if credChanged || mode == updateModeRefresh {
+		if credChanged || mode == updateModeRefresh || !sameCredentialOwner(existing, auth) {
 			applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
 			applyPreservedRenewalState(existing, auth, mode, now)
 			if auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken {
