@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -464,11 +463,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		// The mutation gate and manager lock must protect ownership before any merge or publication.
 		if base == nil || !sameDispatchProvider(base, existing) || !sameDispatchProvider(base, auth) || credentialAccountChanged(base, existing, true) {
 			m.mu.Unlock()
-			return nil, false, false, false, errors.New("credential ownership changed before update")
+			return nil, false, false, false, errCredentialOwnershipChanged
 		}
 		if existing.RegistrationEpoch != base.RegistrationEpoch {
 			m.mu.Unlock()
-			return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d != %d", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch)
+			return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d != %d: %w", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch, errCredentialOwnershipChanged)
 		}
 		if mode == updateModePrepare {
 			revisionChanged := existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing) || existing.AdoptedGrantHash != base.AdoptedGrantHash || AuthGrantFingerprint(existing) != AuthGrantFingerprint(base) || credentialAccountChanged(base, existing, false)
@@ -479,7 +478,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			}
 			if revisionChanged && (CredentialsChanged(base, auth) || AuthGrantFingerprint(base) != AuthGrantFingerprint(auth) || credentialAccountChanged(base, auth, false)) {
 				m.mu.Unlock()
-				return nil, false, false, false, errors.New("credential revision changed before preparation update")
+				return nil, false, false, false, errCredentialOwnershipChanged
 			}
 		}
 	}

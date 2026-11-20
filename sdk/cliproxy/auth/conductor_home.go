@@ -2095,7 +2095,10 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 				if errCtx := creditsCtx.Err(); errCtx != nil {
 					return cliproxyexecutor.Response{}, false, errCtx
 				}
-				refreshed, okRefresh := m.tryRefreshAfterUnauthorized(newUpstreamAttemptContext(creditsCtx), c.auth, errExec, didRefreshOnUnauthorized, execOpts.Headers)
+				refreshed, okRefresh, errOwnership := m.tryRefreshAfterUnauthorized(newUpstreamAttemptContext(creditsCtx), c.auth, errExec, didRefreshOnUnauthorized, execOpts.Headers)
+				if errOwnership != nil {
+					return cliproxyexecutor.Response{}, false, errOwnership
+				}
 				if errCtx := creditsCtx.Err(); errCtx != nil {
 					return cliproxyexecutor.Response{}, false, errCtx
 				}

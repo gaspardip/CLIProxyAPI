@@ -1310,6 +1310,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		}
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
+			if errors.Is(errPrepare, errCredentialOwnershipChanged) {
+				return cliproxyexecutor.Response{}, errPrepare
+			}
 			if preparedAuth != nil {
 				auth = preparedAuth
 			}
@@ -1424,7 +1427,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized, execOpts.Headers); okRefresh {
+				if refreshed, okRefresh, errOwnership := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized, execOpts.Headers); errOwnership != nil {
+					return cliproxyexecutor.Response{}, errOwnership
+				} else if okRefresh {
 					preRefreshExecErr = errExec
 					auth = refreshed
 					activeAuth.Store(auth)
@@ -1619,6 +1624,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		}
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
+			if errors.Is(errPrepare, errCredentialOwnershipChanged) {
+				return cliproxyexecutor.Response{}, errPrepare
+			}
 			if preparedAuth != nil {
 				auth = preparedAuth
 			}
@@ -1733,7 +1741,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					return cliproxyexecutor.Response{}, errCtx
 				}
 				refreshCtx := newUpstreamAttemptContext(execCtx)
-				if refreshed, okRefresh := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized, execOpts.Headers); okRefresh {
+				if refreshed, okRefresh, errOwnership := m.tryRefreshAfterUnauthorized(refreshCtx, auth, errExec, didRefreshOnUnauthorized, execOpts.Headers); errOwnership != nil {
+					return cliproxyexecutor.Response{}, errOwnership
+				} else if okRefresh {
 					preRefreshExecErr = errExec
 					auth = refreshed
 					activeAuth.Store(auth)
@@ -2090,6 +2100,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			preparedAuth, errPrepare = m.prepareRequestAuth(execCtx, executor, auth)
 		}
 		if errPrepare != nil {
+			if selection == nil && errors.Is(errPrepare, errCredentialOwnershipChanged) {
+				return nil, errPrepare
+			}
 			if preparedAuth != nil {
 				auth = preparedAuth
 			}
@@ -3080,7 +3093,7 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 	}
 
 	if !sameDispatchProvider(auth, target) {
-		return auth, errors.New("credential provider changed before preparation")
+		return auth, errCredentialOwnershipChanged
 	}
 
 	if !preparer.ShouldPrepareRequestAuth(target) {
@@ -3140,7 +3153,7 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 	}
 
 	if !sameDispatchProvider(auth, updated) {
-		return auth, errors.New("credential provider changed during preparation")
+		return auth, errCredentialOwnershipChanged
 	}
 	commitCtx := context.WithoutCancel(ctx)
 	if expectedVersion != 0 {
@@ -3155,7 +3168,7 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 			return nil, errVerifyCredentialRemoved
 		}
 		if !sameDispatchProvider(auth, saved) {
-			return auth, errors.New("credential provider changed after preparation")
+			return auth, errCredentialOwnershipChanged
 		}
 		if !committed || baseSuperseded {
 			return nil, errVerifyCredentialSuperseded
@@ -3172,7 +3185,7 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 	}
 	if saved != nil {
 		if !sameDispatchProvider(auth, saved) {
-			return auth, errors.New("credential provider changed after preparation")
+			return auth, errCredentialOwnershipChanged
 		}
 		if errCtx := ctx.Err(); errCtx != nil {
 			return saved, errCtx
@@ -3967,7 +3980,10 @@ func (m *Manager) tryRefreshVerifyAuthAfterUnauthorized(ctx context.Context, aut
 	failedToken := authAccessTokenForRequest(ctx, auth, clientHeaders)
 	if alreadyTried || !authHasRefreshCredential(auth) || hasUnauthorizedAuthFailure(auth) {
 		if failedToken != "" {
-			m.markRejectedAccessToken(auth.ID, failedToken)
+			if err := m.markRejectedAccessToken(auth.ID, failedToken, auth); err != nil {
+				latest, _ := m.GetByID(auth.ID)
+				return latest, false, verifyCredentialSupersededError()
+			}
 		}
 		return auth, false, nil
 	}
