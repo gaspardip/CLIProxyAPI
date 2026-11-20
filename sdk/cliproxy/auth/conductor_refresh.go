@@ -116,7 +116,7 @@ func (m *Manager) queueRefreshUnschedule(authID string, expected *Auth) {
 	}
 	// Recompute only if the credential changed since the terminal decision.
 	current := m.auths[authID]
-	if current != nil && (!sameCredentialOwner(expected, current) || expected.CredentialVersion != current.CredentialVersion) {
+	if current != nil && !sameRevision(expected, current) {
 		loop.queueReschedule(authID)
 	} else {
 		loop.remove(authID)
@@ -1684,14 +1684,12 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			shouldReschedule := false
 			shouldUnschedule := false
 			m.mu.Lock()
-			if !sameCredentialOwner(auth, m.auths[id]) {
+			current, errOwner := m.liveRevisionLocked(auth)
+			if errOwner != nil {
 				m.mu.Unlock()
-				return nil, errCredentialOwnershipChanged
+				return nil, errOwner
 			}
-			if current := m.auths[id]; current != nil &&
-				current.RegistrationEpoch == auth.RegistrationEpoch &&
-				current.CredentialVersion == auth.CredentialVersion &&
-				authHasUnchangedRejectedRefreshToken(current) {
+			if current != nil && authHasUnchangedRejectedRefreshToken(current) {
 				if exp, ok := current.AccessTokenExpirationTime(); ok && !exp.IsZero() && exp.After(checkNow) {
 					if !current.NextRefreshAfter.Equal(exp) {
 						current.NextRefreshAfter = exp
@@ -1722,14 +1720,12 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 		// Access token has expired (or was rejected by a 401) while refresh grant remains terminally rejected.
 		m.mu.Lock()
-		if !sameCredentialOwner(auth, m.auths[id]) {
+		current, errOwner := m.liveRevisionLocked(auth)
+		if errOwner != nil {
 			m.mu.Unlock()
-			return nil, errCredentialOwnershipChanged
+			return nil, errOwner
 		}
-		if current := m.auths[id]; current != nil &&
-			current.RegistrationEpoch == auth.RegistrationEpoch &&
-			current.CredentialVersion == auth.CredentialVersion &&
-			authHasUnchangedRejectedRefreshToken(current) {
+		if current != nil && authHasUnchangedRejectedRefreshToken(current) {
 			wasTerminalUnauthorized := hasUnauthorizedAuthFailure(current)
 			current.Generation++
 			current.UpdatedAt = checkNow
@@ -1806,11 +1802,12 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 		retryAfter := now.Add(backoff)
 		m.mu.Lock()
-		if !sameCredentialOwner(base, m.auths[id]) {
+		current, errOwner := m.liveRevisionLocked(base)
+		if errOwner != nil {
 			m.mu.Unlock()
-			return nil, errCredentialOwnershipChanged
+			return nil, errOwner
 		}
-		if current := m.auths[id]; current != nil {
+		if current != nil {
 			pendingJob := m.refreshJobs[id]
 			isJobPending := pendingJob != nil && current.NextRefreshAfter.Equal(pendingJob.pendingUntil)
 			if isJobPending || current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(retryAfter) {
@@ -1851,18 +1848,23 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		isDisabled := false
 		shouldUnschedule := false
 		m.mu.Lock()
-		if !sameCredentialOwner(base, m.auths[id]) {
+		current, errOwner := m.liveRevisionLocked(base)
+		if errOwner != nil {
+			_, stillRegistered := m.auths[id]
 			m.mu.Unlock()
-			return nil, errCredentialOwnershipChanged
-		}
-		if current := m.auths[id]; current != nil {
-			if base != nil && (current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current)) {
-				m.mu.Unlock()
-				if credentialVersion != 0 {
+			if credentialVersion != 0 {
+				if stillRegistered {
 					return nil, errVerifyCredentialSuperseded
 				}
-				return nil, err
+				return nil, errVerifyCredentialRemoved
 			}
+			return nil, errOwner
+		}
+		if current == nil && credentialVersion != 0 && m.auths[id] != nil {
+			m.mu.Unlock()
+			return nil, errVerifyCredentialSuperseded
+		}
+		if current != nil {
 			if hasUnauthorizedAuthFailure(current) && !forceRefresh {
 				m.mu.Unlock()
 				return nil, err

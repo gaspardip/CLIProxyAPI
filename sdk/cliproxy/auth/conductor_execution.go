@@ -1254,6 +1254,8 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
+	revisionRetries := 0
+pick:
 	for {
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
@@ -1310,7 +1312,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		}
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
-			if errors.Is(errPrepare, errCredentialOwnershipChanged) {
+			if errors.Is(errPrepare, errCredentialRevisionChanged) {
 				return cliproxyexecutor.Response{}, errPrepare
 			}
 			if preparedAuth != nil {
@@ -1416,6 +1418,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			startExec := time.Now()
 			var preRefreshExecErr error
 			if errPolicy := m.validateDispatchAuth(execCtx, routeModel, execOpts, auth); errPolicy != nil {
+				if retryDispatchSelection(errPolicy, auth.ID, tried, attempted, &revisionRetries) {
+					continue pick
+				}
 				return cliproxyexecutor.Response{}, errPolicy
 			}
 			resp, errExec := executor.Execute(execCtx, auth, execReq, execOpts)
@@ -1441,6 +1446,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					if errPolicy := m.validateDispatchAuth(execCtx, routeModel, execOpts, auth); errPolicy != nil {
+						if retryDispatchSelection(errPolicy, auth.ID, tried, attempted, &revisionRetries) {
+							continue pick
+						}
 						return cliproxyexecutor.Response{}, errPolicy
 					}
 					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
@@ -1570,6 +1578,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
+	revisionRetries := 0
+pick:
 	for {
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
@@ -1626,7 +1636,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		}
 		preparedAuth, errPrepare := m.prepareRequestAuth(execCtx, executor, auth)
 		if errPrepare != nil {
-			if errors.Is(errPrepare, errCredentialOwnershipChanged) {
+			if errors.Is(errPrepare, errCredentialRevisionChanged) {
 				return cliproxyexecutor.Response{}, errPrepare
 			}
 			if preparedAuth != nil {
@@ -1732,6 +1742,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			startExec := time.Now()
 			var preRefreshExecErr error
 			if errPolicy := m.validateDispatchAuth(execCtx, routeModel, execOpts, auth); errPolicy != nil {
+				if retryDispatchSelection(errPolicy, auth.ID, tried, attempted, &revisionRetries) {
+					continue pick
+				}
 				return cliproxyexecutor.Response{}, errPolicy
 			}
 			resp, errExec := executor.CountTokens(execCtx, auth, execReq, execOpts)
@@ -1757,6 +1770,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					if errPolicy := m.validateDispatchAuth(execCtx, routeModel, execOpts, auth); errPolicy != nil {
+						if retryDispatchSelection(errPolicy, auth.ID, tried, attempted, &revisionRetries) {
+							continue pick
+						}
 						return cliproxyexecutor.Response{}, errPolicy
 					}
 					resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
@@ -1902,6 +1918,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	var lastErr error
 	var upstreamErr error
 	var roundTiming homeRetryRoundTiming
+	revisionRetries := 0
 	for {
 		allowSameAuthRetry := homeMode && homeSameAuthRetryPending && lastHomeAuthID != "" && homeSameAuthRetries[lastHomeAuthID] == 0
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !allowSameAuthRetry {
@@ -2104,7 +2121,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			preparedAuth, errPrepare = m.prepareRequestAuth(execCtx, executor, auth)
 		}
 		if errPrepare != nil {
-			if selection == nil && errors.Is(errPrepare, errCredentialOwnershipChanged) {
+			if selection == nil && errors.Is(errPrepare, errCredentialRevisionChanged) {
 				return nil, errPrepare
 			}
 			if preparedAuth != nil {
@@ -2235,6 +2252,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 		streamResult, errStream := m.executeStreamWithModelPool(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil)
 		if errStream != nil {
+			if selection == nil && retryDispatchSelection(errStream, auth.ID, tried, attempted, &revisionRetries) {
+				continue
+			}
 			if isCredentialTerminatedError(errStream) {
 				recordRequestRefusedAuth(ctx, auth.ID)
 				if selection != nil {
@@ -3080,127 +3100,139 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 	}
 	defer releaseRefresh()
 
-	m.mu.RLock()
-	current := m.auths[id]
-	var target *Auth
-	if current != nil {
-		target = current.Clone()
-	}
-	m.mu.RUnlock()
-	if target == nil {
-		if expectedVersion != 0 {
-			return nil, errVerifyCredentialRemoved
+	// Each attempt prepares one live revision. A result for a revision that moved is redone, never merged across.
+	for attempt := 0; ; attempt++ {
+		m.mu.RLock()
+		current := m.auths[id]
+		var target *Auth
+		if current != nil {
+			target = current.Clone()
 		}
-		return nil, fmt.Errorf("prepare %s auth: credential no longer registered", prepareProviderLabel(auth.Provider))
-	}
-	if expectedVersion != 0 && ((expectedEpoch != 0 && target.RegistrationEpoch != expectedEpoch) || target.CredentialVersion != expectedVersion) {
-		return nil, errVerifyCredentialSuperseded
-	}
-
-	if !sameDispatchProvider(auth, target) {
-		return auth, errCredentialOwnershipChanged
-	}
-
-	if !preparer.ShouldPrepareRequestAuth(target) {
-		return target, nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	base := target.Clone()
-	currentExpectedVersion := expectedVersion
-	var latestCommitted *Auth
-	prepOpts := executionAuthRefreshOptions{
-		holdRefreshLock: true,
-		expectedEpoch:   expectedEpoch,
-		onAuthUpdated: func(saved *Auth) {
-			if saved != nil {
-				base = saved.Clone()
-				latestCommitted = saved.Clone()
+		m.mu.RUnlock()
+		if target == nil {
+			if expectedVersion != 0 {
+				return nil, errVerifyCredentialRemoved
 			}
-		},
-	}
-	if expectedVersion != 0 {
-		prepOpts.expectedVersion = &currentExpectedVersion
-	}
-	prepCtx := m.withExecutionAuthRefresh(ctx, prepOpts)
-	updated, errPrepare := preparer.PrepareRequestAuth(prepCtx, base.Clone())
-	if expectedVersion != 0 {
-		currentAfter, okAfter := m.GetByID(id)
-		if !okAfter || currentAfter == nil {
-			return nil, errVerifyCredentialRemoved
+			return nil, fmt.Errorf("prepare %s auth: credential no longer registered", prepareProviderLabel(auth.Provider))
 		}
-		if (expectedEpoch != 0 && currentAfter.RegistrationEpoch != expectedEpoch) || currentAfter.CredentialVersion != currentExpectedVersion {
+		if expectedVersion != 0 && ((expectedEpoch != 0 && target.RegistrationEpoch != expectedEpoch) || target.CredentialVersion != expectedVersion) {
 			return nil, errVerifyCredentialSuperseded
 		}
-	}
-	if errPrepare != nil {
-		if latestCommitted != nil {
-			return latestCommitted, errPrepare
+
+		if !sameDispatchProvider(auth, target) {
+			return auth, errCredentialOwnershipChanged
 		}
-		return auth, errPrepare
-	}
-	if updated == nil {
-		if latestCommitted != nil {
+
+		if !preparer.ShouldPrepareRequestAuth(target) {
+			return target, nil
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+
+		base := target.Clone()
+		currentExpectedVersion := expectedVersion
+		var latestCommitted *Auth
+		prepOpts := executionAuthRefreshOptions{
+			holdRefreshLock: true,
+			expectedEpoch:   expectedEpoch,
+			onAuthUpdated: func(saved *Auth) {
+				if saved != nil {
+					base = saved.Clone()
+					latestCommitted = saved.Clone()
+				}
+			},
+		}
+		if expectedVersion != 0 {
+			prepOpts.expectedVersion = &currentExpectedVersion
+		}
+		prepCtx := m.withExecutionAuthRefresh(ctx, prepOpts)
+		updated, errPrepare := preparer.PrepareRequestAuth(prepCtx, base.Clone())
+		if expectedVersion != 0 {
+			currentAfter, okAfter := m.GetByID(id)
+			if !okAfter || currentAfter == nil {
+				return nil, errVerifyCredentialRemoved
+			}
+			if (expectedEpoch != 0 && currentAfter.RegistrationEpoch != expectedEpoch) || currentAfter.CredentialVersion != currentExpectedVersion {
+				return nil, errVerifyCredentialSuperseded
+			}
+		}
+		if errPrepare != nil {
+			if latestCommitted != nil {
+				return latestCommitted, errPrepare
+			}
+			return auth, errPrepare
+		}
+		if updated == nil {
+			if latestCommitted != nil {
+				if errCtx := ctx.Err(); errCtx != nil {
+					return latestCommitted, errCtx
+				}
+				return latestCommitted, nil
+			}
+			return target, nil
+		}
+		if latestCommitted != nil && preparedAuthMatchesBase(base, updated) {
 			if errCtx := ctx.Err(); errCtx != nil {
 				return latestCommitted, errCtx
 			}
 			return latestCommitted, nil
 		}
-		return target, nil
-	}
-	if latestCommitted != nil && preparedAuthMatchesBase(base, updated) {
-		if errCtx := ctx.Err(); errCtx != nil {
-			return latestCommitted, errCtx
-		}
-		return latestCommitted, nil
-	}
 
-	if !sameDispatchProvider(auth, updated) {
-		return auth, errCredentialOwnershipChanged
-	}
-	commitCtx := context.WithoutCancel(ctx)
-	if expectedVersion != 0 {
-		saved, committed, baseSuperseded, errUpdate := m.updatePreparedAuthStrict(commitCtx, base, updated)
-		if errUpdate != nil {
-			if strings.Contains(errUpdate.Error(), "stale registration epoch") {
+		if !sameDispatchProvider(auth, updated) {
+			return auth, errCredentialOwnershipChanged
+		}
+		commitCtx := context.WithoutCancel(ctx)
+		if expectedVersion != 0 {
+			saved, committed, baseSuperseded, errUpdate := m.updatePreparedAuthStrict(commitCtx, base, updated)
+			if errUpdate != nil {
+				if strings.Contains(errUpdate.Error(), "stale registration epoch") {
+					return nil, errVerifyCredentialSuperseded
+				}
+				return nil, errUpdate
+			}
+			if saved == nil {
+				return nil, errVerifyCredentialRemoved
+			}
+			if !sameDispatchProvider(auth, saved) {
+				return auth, errCredentialOwnershipChanged
+			}
+			if !committed || baseSuperseded {
 				return nil, errVerifyCredentialSuperseded
 			}
-			return nil, errUpdate
+			if errCtx := ctx.Err(); errCtx != nil {
+				return saved, errCtx
+			}
+			return saved, nil
 		}
-		if saved == nil {
-			return nil, errVerifyCredentialRemoved
-		}
-		if !sameDispatchProvider(auth, saved) {
-			return auth, errCredentialOwnershipChanged
-		}
-		if !committed || baseSuperseded {
-			return nil, errVerifyCredentialSuperseded
-		}
-		if errCtx := ctx.Err(); errCtx != nil {
-			return saved, errCtx
-		}
-		return saved, nil
-	}
 
-	saved, errUpdate := m.UpdatePreparedAuth(commitCtx, base, updated)
-	if errUpdate != nil {
-		return auth, errUpdate
-	}
-	if saved != nil {
-		if !sameDispatchProvider(auth, saved) {
-			return auth, errCredentialOwnershipChanged
+		saved, errUpdate := m.UpdatePreparedAuth(commitCtx, base, updated)
+		if errors.Is(errUpdate, errCredentialRevisionChanged) && !errors.Is(errUpdate, errCredentialOwnershipChanged) {
+			// Credentials minted for an older grant are stale; metadata is rediscovered on the live grant.
+			if CredentialsChanged(base, updated) {
+				return auth, errCredentialOwnershipChanged
+			}
+			if attempt < maxDispatchRevisionRetries {
+				continue
+			}
 		}
-		if errCtx := ctx.Err(); errCtx != nil {
-			return saved, errCtx
+		if errUpdate != nil {
+			return auth, errUpdate
 		}
-		return saved, nil
+		if saved != nil {
+			if !sameDispatchProvider(auth, saved) {
+				return auth, errCredentialOwnershipChanged
+			}
+			if errCtx := ctx.Err(); errCtx != nil {
+				return saved, errCtx
+			}
+			return saved, nil
+		}
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "meta") {
+			return nil, fmt.Errorf("prepare meta auth: credential removed during mint")
+		}
+		return nil, fmt.Errorf("prepare %s auth: credential removed during preparation", prepareProviderLabel(auth.Provider))
 	}
-	if strings.EqualFold(strings.TrimSpace(auth.Provider), "meta") {
-		return nil, fmt.Errorf("prepare meta auth: credential removed during mint")
-	}
-	return nil, fmt.Errorf("prepare %s auth: credential removed during preparation", prepareProviderLabel(auth.Provider))
 }
 
 func contextWithRequestedModelAlias(ctx context.Context, opts cliproxyexecutor.Options, fallback string) context.Context {

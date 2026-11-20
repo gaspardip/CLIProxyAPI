@@ -460,26 +460,24 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		m.authEpochs[auth.ID] = existing.RegistrationEpoch
 	}
 	if mode == updateModePrepare || mode == updateModeRefresh {
-		// The mutation gate and manager lock must protect ownership before any merge or publication.
-		if base == nil || !sameDispatchProvider(base, existing) || !sameDispatchProvider(base, auth) || credentialAccountChanged(base, existing, true) {
+		// The mutation gate and manager lock make this a compare-and-swap on the revision base was read from.
+		if base == nil || !sameDispatchProvider(base, existing) || !sameDispatchProvider(base, auth) || credentialAccountChanged(base, existing, true) || credentialAccountConflict(base, existing, auth) {
 			m.mu.Unlock()
 			return nil, false, false, false, errCredentialOwnershipChanged
 		}
+		// Keep upstream's "stale registration epoch" text: its verify callers match on it.
 		if existing.RegistrationEpoch != base.RegistrationEpoch {
 			m.mu.Unlock()
 			return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d != %d: %w", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch, errCredentialOwnershipChanged)
 		}
-		if mode == updateModePrepare {
-			revisionChanged := existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing) || existing.AdoptedGrantHash != base.AdoptedGrantHash || AuthGrantFingerprint(existing) != AuthGrantFingerprint(base) || credentialAccountChanged(base, existing, false)
-			if revisionChanged && strictPrepareVersion {
+		if mode == updateModePrepare && !sameRevision(base, existing) {
+			if strictPrepareVersion {
 				current := existing.Clone()
 				m.mu.Unlock()
 				return current, false, true, false, nil
 			}
-			if revisionChanged && (CredentialsChanged(base, auth) || AuthGrantFingerprint(base) != AuthGrantFingerprint(auth) || credentialAccountChanged(base, auth, false)) {
-				m.mu.Unlock()
-				return nil, false, false, false, errCredentialOwnershipChanged
-			}
+			m.mu.Unlock()
+			return nil, false, false, false, errCredentialRevisionChanged
 		}
 	}
 	baseSuperseded = base != nil && (existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing))
@@ -565,6 +563,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	cooldownStateChanged := false
 	now := time.Now()
+	// Cooldowns belong to the account that earned them; a replacement for another account starts clean.
+	sameOwner := sameCredentialOwner(existing, auth)
 	if !existing.Disabled && existing.Status != StatusDisabled && !auth.Disabled && auth.Status != StatusDisabled {
 		if isFileSnapshot {
 			auth.ModelStates = cloneModelStates(existing.ModelStates)
@@ -576,7 +576,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		} else if len(auth.ModelStates) == 0 && len(existing.ModelStates) > 0 {
 			auth.ModelStates = cloneModelStates(existing.ModelStates)
 		}
-		if isFileSnapshot || (credChanged && mode == updateModeReplace && existing.Quota.Exceeded && existing.Quota.NextRecoverAt.After(now) && !auth.Quota.NextRecoverAt.After(now)) {
+		if sameOwner && (isFileSnapshot || (credChanged && mode == updateModeReplace && existing.Quota.Exceeded && existing.Quota.NextRecoverAt.After(now) && !auth.Quota.NextRecoverAt.After(now))) {
 			if (auth.Status == "" || auth.Status == StatusActive) && existing.Status != "" {
 				auth.Status = existing.Status
 			}
@@ -603,7 +603,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.forceCooldownSeeded = existing.forceCooldownSeeded
 		}
 		clearedAuthGrantRetry := false
-		if credChanged || mode == updateModeRefresh || !sameCredentialOwner(existing, auth) {
+		if !sameOwner {
+			cooldownStateChanged = clearCooldownStateForAuth(auth, now) || cooldownStateChanged
+		}
+		if credChanged || mode == updateModeRefresh || !sameOwner {
 			applyPreservedRejectedTokens(existing, auth, mode == updateModeRefresh)
 			applyPreservedRenewalState(existing, auth, mode, now)
 			if auth.RejectedAccessToken == "" || authAccessToken(auth) != auth.RejectedAccessToken {
@@ -679,7 +682,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		devinQuotaRestored := mode == updateModeRefresh && applyDevinQuotaRestoration(auth, existing, now)
 		if devinQuotaRestored {
 			cooldownStateChanged = true
-		} else if existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
+		} else if sameOwner && existing.Quota.Exceeded && existing.Quota.Reason == "credential_quota" && existing.Quota.NextRecoverAt.After(now) {
 			auth.Unavailable = existing.Unavailable
 			if clearedAuthGrantRetry {
 				auth.NextRetryAfter = existing.Quota.NextRecoverAt
@@ -790,15 +793,15 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		return nil, false, true, false, fmt.Errorf("auth %s changed registration during persistence", auth.ID)
 	}
 	// Runtime changes during Save belong only to the original account.
-	sameOwner := sameCredentialOwner(existingBeforeSave, auth)
-	if sameOwner {
+	sameSaveOwner := sameCredentialOwner(existingBeforeSave, auth)
+	if sameSaveOwner {
 		mergeAuthSaveDelta(auth, existingBeforeSave, existing, false)
 	}
 	if m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) {
 		cooldownStateChanged = true
 		updateAggregatedAvailability(auth, now)
 	}
-	if sameOwner {
+	if sameSaveOwner {
 		if (auth.RejectedAccessToken == "" && existing.RejectedAccessToken != "") || (auth.RejectedSIWCAccessToken == "" && existing.RejectedSIWCAccessToken != "") {
 			probe := auth.Clone()
 			probe.CodexRefreshPatch = refreshPatchBeforeSave
@@ -1173,23 +1176,4 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 	defer releaseFg()
 	_, err := store.Save(ctx, auth)
 	return err
-}
-
-// ignoreMissing allows profile discovery without treating it as an account replacement.
-func credentialAccountChanged(base, current *Auth, ignoreMissing bool) bool {
-	for _, key := range []string{"email", "account_id", "account_uuid", "organization_uuid"} {
-		for _, pair := range [][2]string{{authMetadataString(base, key), authMetadataString(current, key)}, {base.Attributes[key], current.Attributes[key]}} {
-			before, after := strings.TrimSpace(pair[0]), strings.TrimSpace(pair[1])
-			if ignoreMissing && (before == "" || after == "") {
-				continue
-			}
-			if key == "email" && strings.EqualFold(before, after) {
-				continue
-			}
-			if before != after {
-				return true
-			}
-		}
-	}
-	return false
 }
