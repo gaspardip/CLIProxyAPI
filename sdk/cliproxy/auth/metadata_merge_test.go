@@ -557,3 +557,22 @@ func TestMergeExistingAuthMetadataPortalAttributionDeterministic(t *testing.T) {
 		t.Fatalf("expected stale portal to be skipped when target defines oauth_provider, got %#v", reloginTarget.Metadata["portal"])
 	}
 }
+
+// A profile discovered for the old token must not pair with the refreshed token.
+func TestMergeRefreshedAuthKeepsIdentityWithRotatedToken(t *testing.T) {
+	base := &Auth{ID: "a", Metadata: map[string]any{"access_token": "old", "account_uuid": "acct-refresh", "organization_uuid": "org-refresh"}}
+	current := &Auth{ID: "a", Metadata: map[string]any{"access_token": "old", "account_uuid": "acct-old-profile", "organization_uuid": "org-old-profile"}}
+	updated := &Auth{ID: "a", Metadata: map[string]any{"access_token": "new", "account_uuid": "acct-refresh", "organization_uuid": "org-refresh"}}
+
+	merged := MergeRefreshedAuth(base, current, updated)
+	if merged.Metadata["access_token"] != "new" || merged.Metadata["account_uuid"] != "acct-refresh" || merged.Metadata["organization_uuid"] != "org-refresh" {
+		t.Fatalf("merged identity = %v, want new token with the refresh's identity", merged.Metadata)
+	}
+
+	// Same token: a concurrently discovered profile still wins.
+	updated.Metadata["access_token"] = "old"
+	merged = MergeRefreshedAuth(base, current, updated)
+	if merged.Metadata["account_uuid"] != "acct-old-profile" {
+		t.Fatalf("account_uuid = %v, want the concurrent profile for an unrotated token", merged.Metadata["account_uuid"])
+	}
+}
