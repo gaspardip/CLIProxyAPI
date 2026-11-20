@@ -1542,7 +1542,7 @@ func (m *Manager) markRejectedAccessToken(id, failedAccessToken string, expected
 	defer releaseMutation()
 	m.mu.Lock()
 	current := m.auths[id]
-	if expected != nil && (!sameDispatchProvider(expected, current) || expected.RegistrationEpoch != current.RegistrationEpoch || credentialAccountChanged(expected, current, true)) {
+	if expected != nil && !sameCredentialOwner(expected, current) {
 		m.mu.Unlock()
 		return errCredentialOwnershipChanged
 	}
@@ -1617,7 +1617,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 		return nil, errors.New("auth or executor not found")
 	}
-	if hasSelected && (!sameDispatchProvider(selected, auth) || selected.RegistrationEpoch != auth.RegistrationEpoch || credentialAccountChanged(selected, auth, true)) {
+	if hasSelected && !sameCredentialOwner(selected, auth) {
 		return nil, errCredentialOwnershipChanged
 	}
 	if exec == nil {
@@ -1673,6 +1673,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			shouldReschedule := false
 			shouldUnschedule := false
 			m.mu.Lock()
+			if !sameCredentialOwner(auth, m.auths[id]) {
+				m.mu.Unlock()
+				return nil, errCredentialOwnershipChanged
+			}
 			if current := m.auths[id]; current != nil &&
 				current.RegistrationEpoch == auth.RegistrationEpoch &&
 				current.CredentialVersion == auth.CredentialVersion &&
@@ -1707,6 +1711,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 		// Access token has expired (or was rejected by a 401) while refresh grant remains terminally rejected.
 		m.mu.Lock()
+		if !sameCredentialOwner(auth, m.auths[id]) {
+			m.mu.Unlock()
+			return nil, errCredentialOwnershipChanged
+		}
 		if current := m.auths[id]; current != nil &&
 			current.RegistrationEpoch == auth.RegistrationEpoch &&
 			current.CredentialVersion == auth.CredentialVersion &&
@@ -1760,7 +1768,7 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		return nil, ctx.Err()
 	}
 	if updated != nil && !sameDispatchProvider(base, updated) {
-		return nil, errors.New("credential provider changed during refresh")
+		return nil, errCredentialOwnershipChanged
 	}
 	now := time.Now()
 	isRefreshDeferred := errors.Is(err, baseauth.ErrRefreshDeferred) || errors.Is(err, codex.ErrSIWCRefreshDeferred)
@@ -1787,6 +1795,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 		retryAfter := now.Add(backoff)
 		m.mu.Lock()
+		if !sameCredentialOwner(base, m.auths[id]) {
+			m.mu.Unlock()
+			return nil, errCredentialOwnershipChanged
+		}
 		if current := m.auths[id]; current != nil {
 			pendingJob := m.refreshJobs[id]
 			isJobPending := pendingJob != nil && current.NextRefreshAfter.Equal(pendingJob.pendingUntil)
@@ -1828,6 +1840,10 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		isDisabled := false
 		shouldUnschedule := false
 		m.mu.Lock()
+		if !sameCredentialOwner(base, m.auths[id]) {
+			m.mu.Unlock()
+			return nil, errCredentialOwnershipChanged
+		}
 		if current := m.auths[id]; current != nil {
 			if base != nil && (current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current)) {
 				m.mu.Unlock()
