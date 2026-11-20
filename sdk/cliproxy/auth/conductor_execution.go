@@ -3168,7 +3168,7 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 
 	saved, errUpdate := m.UpdatePreparedAuth(commitCtx, base, updated)
 	if errUpdate != nil {
-		return nil, errUpdate
+		return auth, errUpdate
 	}
 	if saved != nil {
 		if !sameDispatchProvider(auth, saved) {
