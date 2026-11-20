@@ -754,6 +754,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			}
 		}
 	}
+	if !sameCredentialOwner(existing, auth) {
+		auth.RejectedAccessToken = ""
+		auth.RejectedSIWCAccessToken = ""
+	}
 	auth.UpdatedAt = now
 	cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
 	seedInitialForceCooldownDeadlines(auth)
