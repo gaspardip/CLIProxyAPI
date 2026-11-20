@@ -754,10 +754,6 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			}
 		}
 	}
-	if !sameCredentialOwner(existing, auth) {
-		auth.RejectedAccessToken = ""
-		auth.RejectedSIWCAccessToken = ""
-	}
 	auth.UpdatedAt = now
 	cooldownStateChanged = m.migrateAuthAliasModelStatesLocked(auth, nil, now, false) || cooldownStateChanged
 	seedInitialForceCooldownDeadlines(auth)
@@ -957,7 +953,7 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 		m.scheduler.RecordRemovalTombstone(id, tombstoneEpoch)
 	}
 	m.structuralEpoch.Add(1)
-	m.queueRefreshUnschedule(id)
+	m.queueRefreshUnschedule(id, nil)
 	m.invalidateSessionAffinity(id)
 
 	if provider != "" {
