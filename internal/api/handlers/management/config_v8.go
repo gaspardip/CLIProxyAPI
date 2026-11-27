@@ -217,6 +217,16 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
+	// Persist the parser's prepared hash in the canonical tree so disk and
+	// the application-validated snapshot use the same management key.
+	if secret := configV8Node(root, []string{"management", "secret-key"}); secret != nil && next.RemoteManagement.SecretKey != "" && secret.Value != next.RemoteManagement.SecretKey {
+		secret.Tag, secret.Value = "!!str", next.RemoteManagement.SecretKey
+		data, err = config.ReplaceFirstConfigDocument(data, doc)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": err.Error()})
+			return
+		}
+	}
 	normalized, _, finalCommented, errNormalize := config.NormalizeConfigLayoutSilent(data, true)
 	if errNormalize != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_config", "message": errNormalize.Error()})
