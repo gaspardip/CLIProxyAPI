@@ -106,18 +106,25 @@ func (h *Handler) GetLatestVersion(c *gin.Context) {
 }
 
 func WriteConfig(path string, data []byte) error {
+	_, err := writeConfig(path, data)
+	return err
+}
+
+// writeConfig returns the exact saved bytes without re-reading a file another
+// writer could have changed.
+func writeConfig(path string, data []byte) ([]byte, error) {
 	doc, err := config.DecodeFirstConfigDocument(data)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var commented []config.ArchivedV8Section
 	if config.IsV8ConfigLayout(doc.Content[0]) {
 		normalized, _, sections, errNorm := config.NormalizeConfigLayoutSilent(data, true)
 		if errNorm != nil {
-			return errNorm
+			return nil, errNorm
 		}
 		if errValidate := config.ValidateConfigSave(data, normalized); errValidate != nil {
-			return errValidate
+			return nil, errValidate
 		}
 		data, commented = normalized, sections
 	}
@@ -126,13 +133,16 @@ func WriteConfig(path string, data []byte) error {
 	case errors.Is(err, os.ErrNotExist):
 		err = config.CreateConfigFile(path, data)
 	case err == nil:
-		_, err = config.WriteConfigFileCAS(path, onDisk, data)
+		var saved *config.ConfigFileSnapshot
+		if saved, err = config.WriteConfigFileCAS(path, onDisk, data); err == nil {
+			data = saved.Bytes()
+		}
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	config.WarnUnrecognizedV8Sections(commented)
-	return nil
+	return data, nil
 }
 
 func (h *Handler) PutConfigYAML(c *gin.Context) {
@@ -154,12 +164,6 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 		return
 	}
 	tempFile := tmpFile.Name()
-	if _, errWrite := tmpFile.Write(body); errWrite != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tempFile)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errWrite.Error()})
-		return
-	}
 	if errClose := tmpFile.Close(); errClose != nil {
 		_ = os.Remove(tempFile)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errClose.Error()})
@@ -168,9 +172,21 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 	defer func() {
 		_ = os.Remove(tempFile)
 	}()
+	// Validate the layout that will actually be saved, including any migration.
+	if errWrite := WriteConfig(tempFile, body); errWrite != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errWrite.Error()})
+		return
+	}
 	validated, err := config.LoadConfigOptional(tempFile, false)
 	if err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": err.Error()})
+		return
+	}
+	// Loading prepares the secret hash and removes conflicting legacy fields.
+	// Persist those prepared bytes and publish this same validated snapshot.
+	prepared, err := os.ReadFile(tempFile)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": err.Error()})
 		return
 	}
 	h.mu.Lock()
@@ -178,19 +194,15 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 	if !h.validateConfigLocked(c, validated) {
 		return
 	}
-	if WriteConfig(h.configFilePath, body) != nil {
+	saved, err := writeConfig(h.configFilePath, prepared)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": "failed to write config"})
 		return
 	}
-	// Reload into handler to keep memory in sync
-	newCfg, err := config.LoadConfig(h.configFilePath)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "reload_failed", "message": err.Error()})
-		return
-	}
-	h.cfg = newCfg
+	validated.SourceHash = config.ComputeSourceHash(saved)
+	h.cfg = validated
 	if h.configValidator != nil {
-		h.acceptedConfig = newCfg.CloneForRuntime()
+		h.acceptedConfig = validated.CloneForRuntime()
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "changed": []string{"config"}})
 }
