@@ -106,43 +106,46 @@ func (h *Handler) GetLatestVersion(c *gin.Context) {
 }
 
 func WriteConfig(path string, data []byte) error {
-	_, err := writeConfig(path, data)
-	return err
+	prepared, commented, err := prepareConfigWrite(data)
+	if err != nil {
+		return err
+	}
+	return writePreparedConfig(path, prepared, commented)
 }
 
-// writeConfig returns the exact saved bytes without re-reading a file another
-// writer could have changed.
-func writeConfig(path string, data []byte) ([]byte, error) {
+// prepareConfigWrite finalizes bytes before application validation and persistence.
+func prepareConfigWrite(data []byte) ([]byte, []config.ArchivedV8Section, error) {
 	doc, err := config.DecodeFirstConfigDocument(data)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var commented []config.ArchivedV8Section
-	if config.IsV8ConfigLayout(doc.Content[0]) {
-		normalized, _, sections, errNorm := config.NormalizeConfigLayoutSilent(data, true)
-		if errNorm != nil {
-			return nil, errNorm
-		}
-		if errValidate := config.ValidateConfigSave(data, normalized); errValidate != nil {
-			return nil, errValidate
-		}
-		data, commented = normalized, sections
+	if !config.IsV8ConfigLayout(doc.Content[0]) {
+		return data, nil, nil
 	}
+	normalized, _, sections, errNorm := config.NormalizeConfigLayoutSilent(data, true)
+	if errNorm != nil {
+		return nil, nil, errNorm
+	}
+	if errValidate := config.ValidateConfigSave(data, normalized); errValidate != nil {
+		return nil, nil, errValidate
+	}
+	return normalized, sections, nil
+}
+
+// writePreparedConfig writes the validated bytes unchanged.
+func writePreparedConfig(path string, data []byte, commented []config.ArchivedV8Section) error {
 	onDisk, err := config.ReadConfigFileSnapshot(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		err = config.CreateConfigFile(path, data)
 	case err == nil:
-		var saved *config.ConfigFileSnapshot
-		if saved, err = config.WriteConfigFileCAS(path, onDisk, data); err == nil {
-			data = saved.Bytes()
-		}
+		_, err = config.WriteConfigFileCAS(path, onDisk, data)
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	config.WarnUnrecognizedV8Sections(commented)
-	return data, nil
+	return nil
 }
 
 func (h *Handler) PutConfigYAML(c *gin.Context) {
@@ -156,7 +159,7 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_yaml", "message": err.Error()})
 		return
 	}
-	// Validate config using LoadConfigOptional with optional=false to enforce parsing
+	// Validate a staged file and require all loader rewrites to succeed.
 	tmpDir := filepath.Dir(h.configFilePath)
 	tmpFile, err := os.CreateTemp(tmpDir, "config-validate-*.yaml")
 	if err != nil {
@@ -177,29 +180,28 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errWrite.Error()})
 		return
 	}
-	validated, err := config.LoadConfigOptional(tempFile, false)
+	// Loading prepares the secret hash and removes conflicting legacy fields.
+	// Persist those prepared bytes and publish this same validated snapshot.
+	validated, prepared, err := config.LoadConfigForSave(tempFile)
 	if err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
-	// Loading prepares the secret hash and removes conflicting legacy fields.
-	// Persist those prepared bytes and publish this same validated snapshot.
-	prepared, err := os.ReadFile(tempFile)
+	prepared, commented, err := prepareConfigWrite(prepared)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": err.Error()})
 		return
 	}
+	validated.SourceHash = config.ComputeSourceHash(prepared)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.validateConfigLocked(c, validated) {
 		return
 	}
-	saved, err := writeConfig(h.configFilePath, prepared)
-	if err != nil {
+	if err = writePreparedConfig(h.configFilePath, prepared, commented); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": "failed to write config"})
 		return
 	}
-	validated.SourceHash = config.ComputeSourceHash(saved)
 	h.cfg = validated
 	if h.configValidator != nil {
 		h.acceptedConfig = validated.CloneForRuntime()

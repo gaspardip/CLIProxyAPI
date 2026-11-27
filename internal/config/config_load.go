@@ -49,6 +49,21 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 	return cfg, err
 }
 
+// LoadConfigForSave loads a staged configuration, requires its startup rewrites
+// (such as the management-key hash) to persist, and returns the exact bytes it
+// validated, so a save cannot publish bytes without them.
+func LoadConfigForSave(configFile string) (*Config, []byte, error) {
+	cfg, snapshot, err := loadConfigFile(configFile, false, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	if snapshot == nil {
+		return nil, nil, errors.New("staged config is empty")
+	}
+	cfg.sanitizeStartupConfig()
+	return cfg, snapshot, nil
+}
+
 func loadConfigFile(configFile string, optional, forUpload bool) (cfg *Config, snapshot []byte, err error) {
 	err = withConfigFile(configFile, configWriteIfPossible, func(file *lockedConfigFile) error {
 		data := file.snapshot.data

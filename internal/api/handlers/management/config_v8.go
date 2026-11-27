@@ -240,6 +240,8 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	if h.cfg != nil {
 		next.Home = h.cfg.Home
 	}
+	// The save writes data unchanged, so validate the hash it will publish.
+	next.SourceHash = config.ComputeSourceHash(data)
 	if !h.validateConfigLocked(c, next) {
 		return
 	}
