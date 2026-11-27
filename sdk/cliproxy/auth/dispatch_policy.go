@@ -41,7 +41,8 @@ func (m *Manager) validateDispatchAuth(ctx context.Context, model string, opts c
 			}
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+			// The filter's own cancellation ends the request instead of failing over to another credential.
+			return requestStopError{error: err}
 		}
 		if err != nil || !authorized {
 			// A policy may deny (or report no quota for) a snapshot only because it was superseded;

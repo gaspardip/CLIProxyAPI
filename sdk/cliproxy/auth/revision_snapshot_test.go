@@ -363,6 +363,16 @@ func TestDispatchPolicyDenialOfSupersededSnapshotReselects(t *testing.T) {
 				e := &revisionExecutor{}
 				m.RegisterExecutor(e)
 				a := registerRevisionFixture(t, m, map[string]any{"email": "a@example.com", "access_token": "token-a"})
+				if tc.wantErr != nil {
+					// A second eligible credential is what a retried cancellation would dispatch.
+					other, err := m.Register(ctx, &Auth{ID: a.ID + "-z", Provider: a.Provider, Status: StatusActive, Metadata: map[string]any{"email": "z@example.com", "access_token": "token-z"}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					registry.GetGlobalRegistry().RegisterClient(other.ID, other.Provider, []*registry.ModelInfo{{ID: "fixture-model"}})
+					t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(other.ID) })
+					m.RefreshSchedulerEntry(other.ID)
+				}
 				policy.onFilter = func() {
 					replacement := &Auth{ID: a.ID, Provider: a.Provider, Status: StatusActive, Metadata: map[string]any{"email": "a@example.com", "access_token": "token-a2"}}
 					if _, err := m.Update(ctx, replacement); err != nil {
