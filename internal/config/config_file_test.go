@@ -95,7 +95,7 @@ func TestConfigFileRollbackRestoresCompleteSnapshot(t *testing.T) {
 			err := withConfigFile(path, configWrite, func(f *lockedConfigFile) error {
 				return replaceConfigContents(f.file, f.snapshot.data, []byte(data), func() error {
 					return ErrConfigFileChanged
-				})
+				}, true)
 			})
 			if !errors.Is(err, ErrConfigFileChanged) || readUploadTestConfig(t, path) != original {
 				t.Fatalf("rollback did not restore exact bytes: %v", err)

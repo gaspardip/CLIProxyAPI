@@ -102,7 +102,7 @@ func createConfigFile(location configFileLocation, data []byte) (err error) {
 		return fmt.Errorf("lock new config file: %w", errLock)
 	}
 	defer func() { err = errors.Join(err, unlockConfigFile(file)) }()
-	if errWrite := overwriteConfigFile(file, data, nil); errWrite != nil {
+	if errWrite := overwriteConfigFile(file, data, nil, true); errWrite != nil {
 		return errWrite
 	}
 	if errLink := location.link(name); errLink != nil {
@@ -195,6 +195,8 @@ func ApplyRootedConfigFileCAS(root *os.Root, path string, expected *ConfigFileSn
 type configFileLocation struct {
 	root *os.Root
 	path string
+	// scratch files are read back and deleted, so writes skip the fsync.
+	scratch bool
 }
 
 func (l configFileLocation) parents(create bool) error {
@@ -400,16 +402,16 @@ func (f *lockedConfigFile) replace(data []byte) (*ConfigFileSnapshot, error) {
 	if errValidate := ValidateConfigSave(current, data); errValidate != nil {
 		return nil, errValidate
 	}
-	if errWrite := replaceConfigContents(f.file, current, data, f.checkPath); errWrite != nil {
+	if errWrite := replaceConfigContents(f.file, current, data, f.checkPath, !f.location.scratch); errWrite != nil {
 		return nil, errWrite
 	}
 	retirePersistedServerID(f.snapshot.info, data)
 	return &ConfigFileSnapshot{info: f.snapshot.info, data: bytes.Clone(data)}, nil
 }
 
-func replaceConfigContents(file *os.File, original, replacement []byte, check func() error) error {
-	if errWrite := overwriteConfigFile(file, replacement, check); errWrite != nil {
-		if errRestore := overwriteConfigFile(file, original, nil); errRestore != nil {
+func replaceConfigContents(file *os.File, original, replacement []byte, check func() error, durable bool) error {
+	if errWrite := overwriteConfigFile(file, replacement, check, durable); errWrite != nil {
+		if errRestore := overwriteConfigFile(file, original, nil, durable); errRestore != nil {
 			return errors.Join(errWrite, fmt.Errorf("restore config file snapshot: %w", errRestore))
 		}
 		return errWrite
@@ -417,15 +419,20 @@ func replaceConfigContents(file *os.File, original, replacement []byte, check fu
 	return nil
 }
 
-func overwriteConfigFile(file *os.File, data []byte, check func() error) error {
+// syncConfigFile is a variable so tests can observe durable writes.
+var syncConfigFile = (*os.File).Sync
+
+func overwriteConfigFile(file *os.File, data []byte, check func() error, durable bool) error {
 	if _, errWrite := file.WriteAt(data, 0); errWrite != nil {
 		return errWrite
 	}
 	if errTruncate := file.Truncate(int64(len(data))); errTruncate != nil {
 		return errTruncate
 	}
-	if errSync := file.Sync(); errSync != nil {
-		return errSync
+	if durable {
+		if errSync := syncConfigFile(file); errSync != nil {
+			return errSync
+		}
 	}
 	if check != nil {
 		return check()

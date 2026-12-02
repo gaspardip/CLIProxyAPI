@@ -37,7 +37,7 @@ func PrepareConfigFileForUpload(configFile string) error {
 // directly, not a later read. A nil slice with no error means optional standby
 // and must not be uploaded. A required rewrite on a read-only file is an error.
 func PrepareConfigFileForUploadWithOptional(configFile string, optional bool) ([]byte, error) {
-	_, snapshot, err := loadConfigFile(configFile, optional, true)
+	_, snapshot, err := loadConfigFile(configFileLocation{path: configFile}, optional, true)
 	return snapshot, err
 }
 
@@ -45,7 +45,7 @@ func PrepareConfigFileForUploadWithOptional(configFile string, optional bool) ([
 // for missing files, directories, empty input and YAML decoding failures. A
 // valid read-only config can use a process-local generated server identity.
 func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
-	cfg, _, err := loadConfigFile(configFile, optional, false)
+	cfg, _, err := loadConfigFile(configFileLocation{path: configFile}, optional, false)
 	return cfg, err
 }
 
@@ -53,7 +53,7 @@ func LoadConfigOptional(configFile string, optional bool) (*Config, error) {
 // (such as the management-key hash) to persist, and returns the exact bytes it
 // validated, so a save cannot publish bytes without them.
 func LoadConfigForSave(configFile string) (*Config, []byte, error) {
-	cfg, snapshot, err := loadConfigFile(configFile, false, true)
+	cfg, snapshot, err := loadConfigFile(configFileLocation{path: configFile, scratch: true}, false, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -64,8 +64,8 @@ func LoadConfigForSave(configFile string) (*Config, []byte, error) {
 	return cfg, snapshot, nil
 }
 
-func loadConfigFile(configFile string, optional, forUpload bool) (cfg *Config, snapshot []byte, err error) {
-	err = withConfigFile(configFile, configWriteIfPossible, func(file *lockedConfigFile) error {
+func loadConfigFile(location configFileLocation, optional, forUpload bool) (cfg *Config, snapshot []byte, err error) {
+	err = location.withFile(configWriteIfPossible, func(file *lockedConfigFile) error {
 		data := file.snapshot.data
 		parsed, errParse := validateStartupConfig(data, optional)
 		if errParse != nil {

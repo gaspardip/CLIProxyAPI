@@ -32,7 +32,7 @@ func TestConfigUploadNeverReadsFailedWrite(t *testing.T) {
 			case <-time.After(200 * time.Millisecond):
 			}
 			return errFailed
-		})
+		}, true)
 	})
 	if !errors.Is(err, errFailed) {
 		t.Fatalf("save error = %v, want injected failure", err)

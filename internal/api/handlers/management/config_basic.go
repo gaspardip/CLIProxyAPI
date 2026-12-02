@@ -167,7 +167,14 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "message": err.Error()})
 		return
 	}
+	// Validate the layout that will actually be saved, including any migration.
+	staged, archived, err := prepareConfigWrite(body)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": err.Error()})
+		return
+	}
 	// Validate a staged file and require all loader rewrites to succeed.
+	// The staged copy is deleted after loading, so it is written without fsync.
 	tmpDir := filepath.Dir(h.configFilePath)
 	tmpFile, err := os.CreateTemp(tmpDir, "config-validate-*.yaml")
 	if err != nil {
@@ -175,17 +182,15 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 		return
 	}
 	tempFile := tmpFile.Name()
-	if errClose := tmpFile.Close(); errClose != nil {
-		_ = os.Remove(tempFile)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errClose.Error()})
-		return
-	}
 	defer func() {
 		_ = os.Remove(tempFile)
 	}()
-	// Validate the layout that will actually be saved, including any migration.
-	if errWrite := WriteConfig(tempFile, body); errWrite != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": errWrite.Error()})
+	_, err = tmpFile.Write(staged)
+	if errClose := tmpFile.Close(); err == nil {
+		err = errClose
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": err.Error()})
 		return
 	}
 	// Loading prepares the secret hash and removes conflicting legacy fields.
@@ -206,6 +211,8 @@ func (h *Handler) PutConfigYAML(c *gin.Context) {
 	if !h.validateConfigLocked(c, validated) {
 		return
 	}
+	// Sections the staging pass archived are only comments by the second pass.
+	commented = append(archived, commented...)
 	if err = writePreparedConfig(h.configFilePath, prepared, commented); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "write_failed", "message": "failed to write config"})
 		return
